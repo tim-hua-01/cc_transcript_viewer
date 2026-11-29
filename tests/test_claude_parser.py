@@ -5,12 +5,35 @@ synthetic-user notices, skill injections, and queued prompts with images."""
 from __future__ import annotations
 
 import json
+import signal
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 import claude_parser as claude
 from tests.fixture_builders import _assistant, _user, _write_jsonl
+
+
+@contextmanager
+def _fails_after(seconds: float):
+    """Turn a hang into a failure. A cycle in branch folding doesn't just hang:
+    it appends to a list forever, so without this a regression would eat the
+    machine's memory instead of failing."""
+    if not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def expire(signum, frame):
+        raise TimeoutError(f"still running after {seconds} s")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class BranchFoldingTests(unittest.TestCase):
@@ -281,6 +304,55 @@ class ParallelToolCallTests(unittest.TestCase):
         self.assertEqual(folded[-1]["blocks"][0]["text"], "all done")
         self.assertEqual(branch["count"], len(folded))
         self.assertEqual(data["events"][4]["blocks"][0]["text"], "new reply")
+
+    def _out_of_order_turn(self):
+        """The parallel turn with its second tool_use record appended before
+        the first, which it chains off. Claude Code 2.1.71 wrote this."""
+        records = self._parallel_turn()
+        a1, a2 = records[3], records[4]
+        self.assertEqual((a1["uuid"], a2["parentUuid"]), ("a1", "a1"))
+        records[3], records[4] = a2, a1
+        return records
+
+    def test_tool_use_appended_before_its_parent(self):
+        with _fails_after(2):
+            data = self._parse(self._out_of_order_turn())
+        kinds = self._kinds(data["events"])
+        self.assertNotIn("branch", kinds)
+        self.assertEqual(kinds[:3], ["user", "assistant", "user"])
+        self.assertEqual(data["events"][-1]["blocks"][0]["text"], "all done")
+        tool_names = sorted(
+            b["name"] for e in data["events"] for b in e.get("blocks") or []
+            if b.get("type") == "tool_use"
+        )
+        self.assertEqual(tool_names, ["Bash", "WebSearch", "WebSearch"])
+
+    def test_rewind_folds_around_out_of_order_parallel_turn(self):
+        records = self._out_of_order_turn() + [
+            _user("u2", "a0", "search other things", "2026-01-01T00:00:11Z"),
+            _assistant("a5", "u2", "new reply", "2026-01-01T00:00:12Z"),
+            {"type": "last-prompt", "leafUuid": "u2"},
+        ]
+        with _fails_after(2):
+            data = self._parse(records)
+        self.assertEqual(self._kinds(data["events"]),
+                         ["user", "assistant", "branch", "user", "assistant"])
+        folded = data["events"][2]["groups"][0]
+        self.assertEqual(folded[0]["blocks"][0]["text"], "search things")
+        self.assertEqual(folded[-1]["blocks"][0]["text"], "all done")
+
+    def test_cyclic_parent_links_stay_flat(self):
+        """Two turns whose records name each other as parents, plus a fork so
+        folding runs: the old tree walk never returned on this."""
+        records = [
+            _user("u1", None, "start", "2026-01-01T00:00:00Z"),
+            self._tool_use("x", "y", "msg_x", "tx", "Read", "2026-01-01T00:00:01Z"),
+            self._tool_use("y", "x", "msg_y", "ty", "Read", "2026-01-01T00:00:02Z"),
+            _user("u2", "x", "next", "2026-01-01T00:00:03Z"),
+        ]
+        with _fails_after(2):
+            data = self._parse(records)
+        self.assertEqual(self._kinds(data["events"]), ["user", "assistant", "assistant", "user"])
 
     def test_turn_groups_collapse_a_turn_into_one_node(self):
         groups = claude._turn_groups(self._parallel_turn())

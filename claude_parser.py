@@ -587,6 +587,20 @@ def _turn_groups(records: list[dict]) -> dict:
     return key
 
 
+def _has_cycle(parent_of: dict) -> bool:
+    done: set = set()
+    for start in parent_of:
+        path: set = set()
+        node = start
+        while node is not None and node not in done:
+            if node in path:
+                return True
+            path.add(node)
+            node = parent_of.get(node)
+        done |= path
+    return False
+
+
 def _fold_branches(records: list[dict], events: list[dict], active_leaf) -> list[dict]:
     """Keep only the active conversation path; fold rewound/edited branches into
     inline ``branch`` events the frontend renders as collapsible markers.
@@ -602,9 +616,9 @@ def _fold_branches(records: list[dict], events: list[dict], active_leaf) -> list
     records, so the within-turn forks that parallel tool calls produce are not
     mistaken for rewinds.
 
-    Falls back to the unchanged flat list when there are no forks, the leaf is
-    unusable, or the reconstructed path wouldn't cover every event (so we never
-    silently drop content).
+    Falls back to the unchanged flat list when there are no forks, the parent
+    links form a cycle, the leaf is unusable, or the reconstructed path wouldn't
+    cover every event (so we never silently drop content or loop forever).
     """
     byu: dict = {}
     for r in records:
@@ -615,8 +629,11 @@ def _fold_branches(records: list[dict], events: list[dict], active_leaf) -> list
         return [_strip_event(e) for e in events]
 
     group_of = _turn_groups(records)
-    # Group -> parent group, taken from the group's first-appended record; the
-    # first record of a group can't have its parent inside the same group.
+    # Group -> parent group, taken from the group's first-appended record whose
+    # parent lies outside the group. That is usually its first record, but
+    # Claude Code can append a parallel tool_use record before the sibling it
+    # chains off, and taking that record's parent would make the group its
+    # own parent.
     parent_of: dict = {}
     first_idx: dict = {}
     for i, r in enumerate(records):
@@ -624,17 +641,23 @@ def _fold_branches(records: list[dict], events: list[dict], active_leaf) -> list
         if not u or u not in group_of:
             continue
         g = group_of[u]
-        if g in first_idx:
+        first_idx.setdefault(g, i)
+        if g in parent_of:
             continue
-        first_idx[g] = i
-        pu = r.get("parentUuid")
-        parent_of[g] = group_of.get(pu) if pu in group_of else None
+        parent_group = group_of.get(r.get("parentUuid"))
+        if parent_group != g:
+            parent_of[g] = parent_group
 
     children: dict = {}
     for g in first_idx:  # insertion order = file order
-        children.setdefault(parent_of[g], []).append(g)
+        children.setdefault(parent_of.get(g), []).append(g)
 
     if not any(len(c) > 1 for c in children.values()):
+        return [_strip_event(e) for e in events]
+
+    # The walks below assume a tree. On a cycle, subtree() would append to its
+    # output forever, until the machine runs out of memory.
+    if _has_cycle(parent_of):
         return [_strip_event(e) for e in events]
 
     # An event whose record has no uuid can't be placed on the tree at all, and
